@@ -1,0 +1,21 @@
+# NOTICE
+
+`@yeah9right/dsh-side-chat` 是 [Lone-Jade/dsh-side-chat](https://github.com/Lone-Jade/dsh-side-chat) 的改造版（fork）。
+
+- 上游仓库：https://github.com/Lone-Jade/dsh-side-chat（MIT，Copyright (c) 2026 Lone-Jade）
+- 改造基线：npm `dsh-sidebar-chat@2.0.2`
+- 本项目版本：`@yeah9right/dsh-side-chat@2.1.0`
+
+## 相对上游的改动
+
+1. **适配 DSH 0.2.2**：上游 `runtime.js` 调 `agentLoop.setupAndPublish(ctx, session.id, preparation, options, setup, undefined, 'startup', undefined)`；该内部方法在 0.2.2 已移除，改为 `agentLoop.initializeAgent(ctx, { session, agentOptions: options, source: 'startup', setup })`。
+2. **不再伪造 preparation 句柄**：随上一条一起删掉 `{ session, [Symbol.dispose]() {} }` 这段占位对象。
+3. **包名与模块 id**：`dsh-sidebar-chat` → `@yeah9right/dsh-side-chat`（`client.js` 里的 `__ModuleLoader__.load({ id })` 同步改名）。
+4. **补充包元数据**：`license`、`repository`、`engines.dsh`、`peerDependencies`、`files` 等，上游 manifest 里没有任何一条。
+5. **README 重写**：安装章节改为面向公开发布，去掉本机路径。
+
+代码差异主要落在 `runtime.js`；`index.js` 仅改了文件头注释；`client.js` 仅改了模块 id。其余文件与上游基本一致。
+
+## 许可义务
+
+上游为 MIT，改造版继续以 MIT 分发，保留 Lone-Jade 的版权声明（见 LICENSE）。

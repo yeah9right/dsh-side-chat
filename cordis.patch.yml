@@ -1,0 +1,3 @@
+- insert:
+    - id: side-chat
+      name: '@yeah9right/dsh-side-chat'

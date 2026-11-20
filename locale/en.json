@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Side chat",
+    "description": "Open multiple temporary snapshot forks beside the main chat. Closing a side chat discards it."
+  }
+}
