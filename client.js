@@ -13,8 +13,17 @@ window.__ModuleLoader__.load({
     const records = new Map();
     const listeners = new Set();
     const approved = new Set();
-    let clientId;
+    // 窗口级身份跨重连保持不变：hold 断开后重连、重新 attach 都用同一个 clientId，
+    // 这样 Host 侧的 holders 能认回同一批侧聊，而不是当成新窗口。
+    const clientId = crypto.randomUUID();
+    const STORAGE_KEY = 'sidechat.records.v1';
+    const RECONNECT_DELAYS = [400, 800, 1600, 3200, 6400, 12800];
+    const lifetimeControllers = new Set();
     let lifetime;
+    let reconnectAttempt = 0;
+    let reconnectTimer;
+    // 页面卸载和「关掉这条侧聊」都会 abort 资源流，但只有后者该丢记录。
+    let unloading = false;
     const zh = {
       title: '侧聊', numbered: '侧聊 {index}', new: '新建侧聊',
       description: '从当前对话创建临时分支，独立提问，不打断主聊',
@@ -47,6 +56,7 @@ window.__ModuleLoader__.load({
         return;
       }
       records.set(id, { ...previous, ...patch });
+      persist();
       for (const listener of listeners) {
         listener();
       }
@@ -97,23 +107,106 @@ window.__ModuleLoader__.load({
       context.get('conversation').input.for(context).notify('error', t('error', { message: error.message }));
     }
 
+    function readStored() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (raw === null) {
+          return [];
+        }
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch (_unavailable) {
+        return [];
+      }
+    }
+
+    /** 只存重建标签所需的最小信息，正文和 Agent 都不在浏览器里。 */
+    function persist() {
+      try {
+        const saved = [];
+        for (const [childId, record] of records) {
+          if (record.closed === true || record.expired === true || record.parentSessionId === undefined) {
+            continue;
+          }
+          saved.push({ childId, parentSessionId: record.parentSessionId, index: record.index ?? 1 });
+        }
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(saved));
+      } catch (_unavailable) {
+        // 隐私模式或配额满：退化成纯内存，不影响使用。
+      }
+    }
+
+    function expireAll(message) {
+      for (const id of records.keys()) {
+        update(id, { expired: true, error: message });
+      }
+    }
+
+    /**
+     * 页面重载后把上次的侧聊记录放回内存，标签由宿主按 session 持久化，
+     * 于是标签一打开就能重新 attach 回原来的临时会话，而不是只剩一个空壳。
+     */
+    function restoreStored() {
+      for (const saved of readStored()) {
+        if (typeof saved?.childId !== 'string' || typeof saved?.parentSessionId !== 'string' || records.has(saved.childId)) {
+          continue;
+        }
+        const index = Number.isInteger(saved.index) ? saved.index : 1;
+        records.set(saved.childId, {
+          childId: saved.childId, parentSessionId: saved.parentSessionId, index,
+          title: index === 1 ? t('title') : t('numbered', { index }),
+          running: false, unread: false, hasContent: false, visible: false, closeState: null, error: null,
+        });
+      }
+    }
+
+    /**
+     * 一条 hold 连接代表本窗口的存活。连接结束不再等于侧聊结束：
+     * 先按退避重连，重连期间保持记录不变；重连成功则 Host 侧 holders
+     * 重新挂上同一 clientId，侧聊照常可用。只有重试用尽才标记过期。
+     */
     function connectLifetime() {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
       const controller = new AbortController();
-      const owner = { controller, clientId: crypto.randomUUID() };
-      clientId = owner.clientId;
+      lifetimeControllers.add(controller);
+      const owner = { controller };
       lifetime = owner;
-      const expire = (message) => {
+      const normal = () => {
         if (lifetime !== owner || controller.signal.aborted) {
           return;
         }
         lifetime = undefined;
-        for (const id of records.keys()) {
-          update(id, { expired: true, error: message });
+        lifetimeControllers.delete(controller);
+        if (reconnectAttempt >= RECONNECT_DELAYS.length) {
+          expireAll(t('expired'));
+          return;
         }
+        const delay = RECONNECT_DELAYS[reconnectAttempt];
+        reconnectAttempt += 1;
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = undefined;
+          if (lifetime === undefined) {
+            connectLifetime();
+          }
+        }, delay);
       };
-      void call('hold', { clientId: owner.clientId }, controller.signal)
-        .then(() => expire(t('expired')))
-        .catch((error) => expire(error.message));
+      void call('hold', { clientId }, controller.signal)
+        .then(() => normal())
+        .catch((error) => {
+          if (controller.signal.aborted) {
+            return;
+          }
+          console.warn('[side-chat] window lifetime disconnected, reconnecting', error);
+          normal();
+        });
+    }
+
+    function resetLifetime() {
+      reconnectAttempt = 0;
+      if (lifetime === undefined && reconnectTimer === undefined) {
+        connectLifetime();
+      }
     }
 
     function openSideChat(parentSessionId) {
@@ -267,9 +360,14 @@ window.__ModuleLoader__.load({
       }, [parsed.childId, tab.visible, tab.id]);
       const value = resource.value;
       let content;
-      if (resource.status === 'failed' || record?.expired === true) {
+      if (resource.status === 'failed') {
         content = h('div', { role: 'alert', style: { padding: 24 } },
-          h('p', null, resource.status === 'failed' ? resource.failure.message : record.error),
+          h('p', null, resource.failure.message),
+          h(Button, { variant: 'outline', onClick: () => tab.actions.openTab(NEW_KIND, { replaceTab: true }) }, t('new')));
+      } else if (value === undefined && record?.expired === true) {
+        // 只有在拿不到会话内容时才提示过期，避免把还活着的对话误判成已结束。
+        content = h('div', { role: 'alert', style: { padding: 24 } },
+          h('p', null, record.error ?? t('expired')),
           h(Button, { variant: 'outline', onClick: () => tab.actions.openTab(NEW_KIND, { replaceTab: true }) }, t('new')));
       } else if (value === undefined) {
         content = h('div', { role: 'status', style: { padding: 24 } }, t('loading'));
@@ -380,6 +478,10 @@ window.__ModuleLoader__.load({
           if (!records.has(parsed.childId)) {
             records.set(parsed.childId, { ...parsed, ...value, title: value.index === 1 ? t('title') : t('numbered', { index: value.index }), running: false, unread: false, hasContent: false, visible: false, closeState: null, error: null });
           }
+          // Host 认回了这次 attach，说明窗口身份有效：退避计数归零，
+          // 同时把记录落盘，下次重载还能找回这条侧聊。
+          resetLifetime();
+          persist();
           // `attach` authenticated this exact Host identity. Bootstrap its scope
           // directly: temporary Sessions deliberately do not enter the catalog.
           const authority = ctx.sessions.retainAgentScope(parsed.childId);
@@ -394,12 +496,15 @@ window.__ModuleLoader__.load({
             await waitForAbort(options.signal);
           } finally {
             reference.release();
-            records.delete(parsed.childId);
-            await call('release', { childId: parsed.childId, clientId: holderId }).catch((error) => {
-              if (error.code !== 'side-chat/expired') {
-                console.warn('[side-chat] failed to release temporary chat', error);
-              }
-            });
+            if (!unloading) {
+              records.delete(parsed.childId);
+              persist();
+              await call('release', { childId: parsed.childId, clientId: holderId }).catch((error) => {
+                if (error.code !== 'side-chat/expired') {
+                  console.warn('[side-chat] failed to release temporary chat', error);
+                }
+              });
+            }
           }
         },
       }), 'side-chat: transient resources');
@@ -431,8 +536,22 @@ window.__ModuleLoader__.load({
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'side-chat: dictionaries');
         t = ctx.locale.bind(NS);
         ctx.effect(() => {
+          const markUnloading = () => { unloading = true; };
+          window.addEventListener('pagehide', markUnloading);
+          window.addEventListener('beforeunload', markUnloading);
+          restoreStored();
           connectLifetime();
-          return () => lifetime?.controller.abort();
+          return () => {
+            window.removeEventListener('pagehide', markUnloading);
+            window.removeEventListener('beforeunload', markUnloading);
+            clearTimeout(reconnectTimer);
+            reconnectTimer = undefined;
+            lifetime = undefined;
+            for (const controller of lifetimeControllers) {
+              controller.abort();
+            }
+            lifetimeControllers.clear();
+          };
         }, 'side-chat: window lifetime');
         ctx.inject(['resources', 'sidebarRightTabs'], registerTab);
         ctx.inject(['commandUi'], (scope) => {

@@ -13,6 +13,39 @@ export const inject = ['agents', 'agentLoop', 'sessions', 'sessionController', '
 /** Client ⇄ Host channel for context attachment. */
 const CHANNEL = '/side-chat'
 
+/** 最后一个持有者断开后，先给窗口留一段重连宽限期，避免刷新/掉线就销毁会话。 */
+const HOLD_GRACE_MS = 60_000
+
+/**
+ * 窗口断开后延迟销毁：期间若同一个 clientId 重新 attach，就取消回收。
+ * 宽限期用尽仍无人回来，才真正 dispose 临时 Agent。
+ * @param {Map} attached live side-chat bindings.
+ * @param {Map} opening in-flight forks.
+ * @param {*} binding the binding that lost its last holder.
+ */
+function scheduleReclaim(attached, opening, binding) {
+  if (binding.graceTimer !== undefined) {
+    return
+  }
+  binding.graceTimer = setTimeout(() => {
+    binding.graceTimer = undefined
+    if (binding.holders.size === 0 && attached.has(binding.childId)) {
+      closeSideChat(attached, opening, binding).catch((error) => {
+        console.warn('[side-chat] cleanup failed', error)
+      })
+    }
+  }, HOLD_GRACE_MS)
+  binding.graceTimer.unref?.()
+}
+
+/** 有人回来了，取消待执行的回收。 */
+function cancelReclaim(binding) {
+  if (binding.graceTimer !== undefined) {
+    clearTimeout(binding.graceTimer)
+    binding.graceTimer = undefined
+  }
+}
+
 const SIDE_CHAT_RULES = readFileSync(new URL('./prompts/AGENTS.md', import.meta.url), 'utf8')
 
 /**
@@ -160,9 +193,7 @@ async function serveChannelRequest(ctx, attached, opening, clients, req, res) {
         for (const binding of attached.values()) {
           binding.holders.delete(clientId)
           if (binding.holders.size === 0) {
-            closeSideChat(attached, opening, binding).catch((error) => {
-              console.warn('[side-chat] cleanup failed', error)
-            })
+            scheduleReclaim(attached, opening, binding)
           }
         }
       })
@@ -227,12 +258,15 @@ async function dispatch(ctx, attached, opening, endpoint, payload) {
         throw new SideChatError('side-chat/bad-request', 'clientId is required')
       }
       binding.holders.add(clientId)
+      // 窗口回来了，取消此前排队的回收；主动关闭仍走 close 端点，不受宽限期影响。
+      cancelReclaim(binding)
       return { ok: true, value: describe(binding) }
     }
     if (endpoint === 'release') {
       binding.holders.delete(readString(payload, 'clientId'))
       if (binding.holders.size === 0) {
-        await closeSideChat(attached, opening, binding)
+        // 页面卸载也会走到这里，不能立刻销毁；等宽限期结束仍无人 attach 再回收。
+        scheduleReclaim(attached, opening, binding)
       }
       return { ok: true, value: { released: true } }
     }
@@ -263,6 +297,8 @@ async function openSideChat(ctx, attached, parentSessionId, requestId) {
   if (parent === undefined) {
     throw new SideChatError('side-chat/parent-unavailable', '主对话尚未就绪，请稍后重试。')
   }
+  // `attached` 的 key 是子会话 id：父会话本身是侧聊子会话时，说明这是侧聊套侧聊。
+  // 同一个主对话下开多个侧聊是允许的，index 会接着编号。
   if (attached.has(parentSessionId)) {
     throw new SideChatError('side-chat/nested', '侧聊中不能再创建侧聊。')
   }
@@ -314,6 +350,7 @@ async function closeSideChat(attached, opening, binding) {
   if (binding.closing !== undefined) {
     return binding.closing
   }
+  cancelReclaim(binding)
   binding.closing = (async () => {
     try {
       const handle = await binding.ready
