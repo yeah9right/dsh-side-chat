@@ -18,6 +18,9 @@ window.__ModuleLoader__.load({
     const clientId = crypto.randomUUID();
     const STORAGE_KEY = 'sidechat.records.v1';
     const RECONNECT_DELAYS = [400, 800, 1600, 3200, 6400, 12800];
+    // 每条开着的侧聊定期回 Host 认领一次，兼作保活与探活。
+    const LIVENESS_MS = 45_000;
+    let livenessTimer;
     const lifetimeControllers = new Set();
     let lifetime;
     let reconnectAttempt = 0;
@@ -106,21 +109,26 @@ window.__ModuleLoader__.load({
       return error?.code === 'side-chat/expired' || error?.code === 'session/not-found';
     }
 
-    /** 确认已死：标成过期并落盘摘除，标签会退化成「已结束 + 新建」。 */
+    /**
+     * 确认已死：标成过期并落盘摘除。`gone` 只由 Host 的答复设置，
+     * 用来把还挂着的标签直接换成「已结束 + 新建」，堵住往死会话发消息的口子。
+     */
     function markGone(childId) {
       const record = records.get(childId);
       if (record === undefined || record.closed === true) {
         return;
       }
-      update(childId, { closed: true, expired: true, closeState: null, error: null });
+      update(childId, { closed: true, expired: true, gone: true, closeState: null, error: null });
     }
 
     /**
-     * 问一次 Host 这些侧聊还活不活着。`probe` 只读不登记 holder：
-     * 探活本身不该把一条没人看的侧聊永久续命。
-     * 认不出来的直接摘掉，避免重载后复活一个指向死会话的幽灵标签。
+     * 定期回 Host 核对这些侧聊还活不活着，同时兼作保活：
+     * 真正有标签在渲染的（`tabId` 已被标签写入）才用 `attach` 认领，刷新 holder、
+     * 取消排队回收；只存在于 localStorage 里、没有标签的记录只 `probe`，
+     * 不登记 holder —— 没人看的侧聊不该被永久续命。
+     * 认不出来的直接摘掉，避免留下点了发消息就报错的幽灵标签。
      */
-    async function verifyRecords() {
+    async function healthCheck() {
       const pending = [];
       for (const [childId, record] of records) {
         if (record.closed !== true && record.parentSessionId !== undefined) {
@@ -133,13 +141,30 @@ window.__ModuleLoader__.load({
           return;
         }
         try {
-          await call('probe', { childId, parentSessionId: record.parentSessionId });
+          if (record.tabId !== undefined) {
+            await call('attach', { childId, parentSessionId: record.parentSessionId, clientId });
+          } else {
+            await call('probe', { childId, parentSessionId: record.parentSessionId });
+          }
         } catch (error) {
           if (isGone(error)) {
             markGone(childId);
           }
         }
       }));
+    }
+
+    /** 启动一轮周期检查；已有定时器就复用。 */
+    function startHealthCheck() {
+      if (livenessTimer !== undefined) {
+        return;
+      }
+      livenessTimer = setInterval(() => { void healthCheck(); }, LIVENESS_MS);
+    }
+
+    function stopHealthCheck() {
+      clearInterval(livenessTimer);
+      livenessTimer = undefined;
     }
 
     function notify(sessionId, error) {
@@ -182,7 +207,8 @@ window.__ModuleLoader__.load({
 
     function expireAll(message) {
       for (const id of records.keys()) {
-        update(id, { expired: true, error: message });
+        // 重连彻底失败同样要标 `gone`：Host 那边这一批已经不再有任何存活凭证。
+        update(id, { expired: true, gone: true, error: message });
       }
     }
 
@@ -409,6 +435,12 @@ window.__ModuleLoader__.load({
         content = h('div', { role: 'alert', style: { padding: 24 } },
           h('p', null, resource.failure.message),
           h(Button, { variant: 'outline', onClick: () => tab.actions.openTab(NEW_KIND, { replaceTab: true }) }, t('new')));
+      } else if (record?.gone === true && resource.status !== 'failed') {
+        // 已经确认会话没了：哪怕资源还挂着旧内容也换成结束提示，
+        // 否则输入框照样能打字，消息发出去才收到 `session/not-found`。
+        content = h('div', { role: 'alert', style: { padding: 24 } },
+          h('p', null, record.error ?? t('expired')),
+          h(Button, { variant: 'outline', onClick: () => tab.actions.openTab(NEW_KIND, { replaceTab: true }) }, t('new')));
       } else if (value === undefined && record?.expired === true) {
         // 只有在拿不到会话内容时才提示过期，避免把还活着的对话误判成已结束。
         content = h('div', { role: 'alert', style: { padding: 24 } },
@@ -589,11 +621,14 @@ window.__ModuleLoader__.load({
           restoreStored();
           connectLifetime();
           // 恢复出来的记录只是「上次存在过」，Host 可能早把它回收了。
-          // 探活失败会自动摘除，不会留下点了就报错的幽灵标签。
-          void verifyRecords();
+          // 立刻查一次，再按 LIVENESS_MS 周期查：开着的标签顺带保活，
+          // 死掉的会话会退化成「已结束 + 新建」，不会等到发消息才报错。
+          void healthCheck();
+          startHealthCheck();
           return () => {
             window.removeEventListener('pagehide', markUnloading);
             window.removeEventListener('beforeunload', markUnloading);
+            stopHealthCheck();
             clearTimeout(reconnectTimer);
             reconnectTimer = undefined;
             lifetime = undefined;
