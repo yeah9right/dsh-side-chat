@@ -1,6 +1,6 @@
 {
   "name": "@yeah9right/dsh-side-chat",
-  "version": "2.1.3",
+  "version": "2.1.4",
   "description": "临时侧聊：快照分叉 + 原生输入框 + 多标签 + 不写会话日志。基于 Lone-Jade/dsh-side-chat（MIT）改造，适配 DSH 0.2.2。",
   "type": "module",
   "license": "MIT",

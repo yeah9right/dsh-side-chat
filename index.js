@@ -13,38 +13,11 @@ export const inject = ['agents', 'agentLoop', 'sessions', 'sessionController', '
 /** Client ⇄ Host channel for context attachment. */
 const CHANNEL = '/side-chat'
 
-/** 最后一个持有者断开后，先给窗口留一段重连宽限期，避免刷新/掉线就销毁会话。 */
-const HOLD_GRACE_MS = 60_000
-
 /**
- * 窗口断开后延迟销毁：期间若同一个 clientId 重新 attach，就取消回收。
- * 宽限期用尽仍无人回来，才真正 dispose 临时 Agent。
- * @param {Map} attached live side-chat bindings.
- * @param {Map} opening in-flight forks.
- * @param {*} binding the binding that lost its last holder.
+ * 侧聊只在**显式关闭**时销毁：没有任何按时间回收的路径。
+ * 窗口掉线、刷新、休眠、Host 收不到持有者，都不再触发 dispose，
+ * 只要标签没被关掉，这段侧聊就一直活着（代价是宿主重启才清理）。
  */
-function scheduleReclaim(attached, opening, binding) {
-  if (binding.graceTimer !== undefined) {
-    return
-  }
-  binding.graceTimer = setTimeout(() => {
-    binding.graceTimer = undefined
-    if (binding.holders.size === 0 && attached.has(binding.childId)) {
-      closeSideChat(attached, opening, binding).catch((error) => {
-        console.warn('[side-chat] cleanup failed', error)
-      })
-    }
-  }, HOLD_GRACE_MS)
-  binding.graceTimer.unref?.()
-}
-
-/** 有人回来了，取消待执行的回收。 */
-function cancelReclaim(binding) {
-  if (binding.graceTimer !== undefined) {
-    clearTimeout(binding.graceTimer)
-    binding.graceTimer = undefined
-  }
-}
 
 const SIDE_CHAT_RULES = readFileSync(new URL('./prompts/AGENTS.md', import.meta.url), 'utf8')
 
@@ -190,11 +163,10 @@ async function serveChannelRequest(ctx, attached, opening, clients, req, res) {
       clients.set(clientId, finish)
       res.once('close', () => {
         finish()
+        // 窗口断开只丢掉持有者，不销毁侧聊：没被显式关掉就一直留着，
+        // 窗口重连后 healthCheck 的 attach 会重新认领。
         for (const binding of attached.values()) {
           binding.holders.delete(clientId)
-          if (binding.holders.size === 0) {
-            scheduleReclaim(attached, opening, binding)
-          }
         }
       })
     })
@@ -258,21 +230,16 @@ async function dispatch(ctx, attached, opening, endpoint, payload) {
         throw new SideChatError('side-chat/bad-request', 'clientId is required')
       }
       binding.holders.add(clientId)
-      // 窗口回来了，取消此前排队的回收；主动关闭仍走 close 端点，不受宽限期影响。
-      cancelReclaim(binding)
       return { ok: true, value: describe(binding) }
     }
     if (endpoint === 'probe') {
-      // 只回答「还活着吗」：不登记 holder，也不打断宽限期计时。
-      // 客户端用它筛掉重载后指向已回收会话的陈旧记录。
+      // 只回答「还活着吗」：不登记 holder。
+      // 客户端用它筛掉重载后指向已不存在会话的陈旧记录。
       return { ok: true, value: describe(binding) }
     }
     if (endpoint === 'release') {
       binding.holders.delete(readString(payload, 'clientId'))
-      if (binding.holders.size === 0) {
-        // 页面卸载也会走到这里，不能立刻销毁；等宽限期结束仍无人 attach 再回收。
-        scheduleReclaim(attached, opening, binding)
-      }
+      // 丢掉持有者但不销毁：侧聊只由 close 端点结束。
       return { ok: true, value: { released: true } }
     }
     if (endpoint === 'close') {
@@ -355,7 +322,6 @@ async function closeSideChat(attached, opening, binding) {
   if (binding.closing !== undefined) {
     return binding.closing
   }
-  cancelReclaim(binding)
   binding.closing = (async () => {
     try {
       const handle = await binding.ready

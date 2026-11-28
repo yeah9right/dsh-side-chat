@@ -18,6 +18,8 @@ window.__ModuleLoader__.load({
     const clientId = crypto.randomUUID();
     const STORAGE_KEY = 'sidechat.records.v1';
     const RECONNECT_DELAYS = [400, 800, 1600, 3200, 6400, 12800];
+    // 退避用尽后不再放弃，按这个间隔一直重试：窗口掉线不等于侧聊结束。
+    const RECONNECT_CEILING = 30_000;
     // 每条开着的侧聊定期回 Host 认领一次，兼作保活与探活。
     const LIVENESS_MS = 45_000;
     let livenessTimer;
@@ -122,11 +124,10 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 定期回 Host 核对这些侧聊还活不活着，同时兼作保活：
-     * 真正有标签在渲染的（`tabId` 已被标签写入）才用 `attach` 认领，刷新 holder、
-     * 取消排队回收；只存在于 localStorage 里、没有标签的记录只 `probe`，
-     * 不登记 holder —— 没人看的侧聊不该被永久续命。
-     * 认不出来的直接摘掉，避免留下点了发消息就报错的幽灵标签。
+     * 定期回 Host 认领还开着的侧聊，兼作探活：
+     * 真正有标签在渲染的（`tabId` 已被标签写入）用 `attach` 登记持有者；
+     * 只存在于 localStorage 里、没有标签的记录只 `probe`，不登记持有者。
+     * 宿主那边确实没有了（例如宿主重启过），才退化成「已结束」。
      */
     async function healthCheck() {
       const pending = [];
@@ -205,13 +206,6 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function expireAll(message) {
-      for (const id of records.keys()) {
-        // 重连彻底失败同样要标 `gone`：Host 那边这一批已经不再有任何存活凭证。
-        update(id, { expired: true, gone: true, error: message });
-      }
-    }
-
     /**
      * 页面重载后把上次的侧聊记录放回内存，标签由宿主按 session 持久化，
      * 于是标签一打开就能重新 attach 回原来的临时会话，而不是只剩一个空壳。
@@ -231,9 +225,9 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 一条 hold 连接代表本窗口的存活。连接结束不再等于侧聊结束：
-     * 先按退避重连，重连期间保持记录不变；重连成功则 Host 侧 holders
-     * 重新挂上同一 clientId，侧聊照常可用。只有重试用尽才标记过期。
+     * 一条 hold 连接代表本窗口的存活，但它断了**不等于**侧聊结束：
+     * 一直重连，退避走完就固定按 `RECONNECT_CEILING` 反复试，永不放弃。
+     * 只有「用户关掉标签」才会结束一段侧聊。
      */
     function connectLifetime() {
       clearTimeout(reconnectTimer);
@@ -248,11 +242,9 @@ window.__ModuleLoader__.load({
         }
         lifetime = undefined;
         lifetimeControllers.delete(controller);
-        if (reconnectAttempt >= RECONNECT_DELAYS.length) {
-          expireAll(t('expired'));
-          return;
-        }
-        const delay = RECONNECT_DELAYS[reconnectAttempt];
+        const delay = reconnectAttempt < RECONNECT_DELAYS.length
+          ? RECONNECT_DELAYS[reconnectAttempt]
+          : RECONNECT_CEILING;
         reconnectAttempt += 1;
         reconnectTimer = setTimeout(() => {
           reconnectTimer = undefined;
