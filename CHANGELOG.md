@@ -1,5 +1,43 @@
 # 更新日志
 
+## 2.1.2 — 修复侧聊「session not found」报错
+
+2.1.1 修好了「突然消失」，但留下一个尾巴：标签能活过来了，Host 侧的侧聊会话却还是内存态，被回收之后标签仍以为自己活着。于是你再往里发消息，顶部就弹一条：
+
+```
+session "side-chat-xxxxxxxx-..." not found (session/not-found)
+```
+
+### 为什么报这个
+
+- 侧聊 Agent 不落盘（`runtime.js` 用 `prepare` 替 `create`，`initializeAgent` 不传 `stored`），`dispose()` 之后这个 id 在 Host 里就是彻底不存在。
+- 2.1.1 加的 `restoreStored()` 只是把 `localStorage` 里的记录放回 `records`，**没有回问 Host 还活不活着**。
+- 资源 `open()` 的 `attach` 失败时只把 `side-chat/expired` 当成结束，`session/not-found` 不在名单里，记录不被标过期，标签继续渲染，`SideChatTab` 的三分支也就进不了「已结束 + 新建」那一支。
+- 结果：裸错误被客户端拼成 `message (code)` 弹成横幅，而不是老老实实告诉你「这段侧聊结束了」。
+
+### 改了什么
+
+**Client（`client.js`）**
+
+- 新增 `isGone(error)`：`side-chat/expired` 与 `session/not-found` 视为同一种「已经没了」。
+- 新增 `markGone(childId)`：标成 `closed + expired` 并清掉旧错误，标签退化成「已结束 + 新建侧聊」。
+- 新增 `verifyRecords()`：启动后对所有未关闭的记录并发 `probe` 一次，认不出来的自动摘除，不再复活幽灵标签。
+- `attach` 失败、`finishClose`、`release` 三处判断统一走 `isGone()`，不再各写各的。
+- `startSideChat` 失败清理补 `.catch(() => {})` 与 `persist()`，避免清理失败把错误再抛一层。
+
+**Host（`index.js`）**
+
+- 新增只读端点 `probe`：只回答「还活着吗」，**不**登记 holder、**不**打断 60 秒回收计时——探活不该给一条没人看的侧聊续命。
+
+### 升级后你会看到
+
+- 会话已被回收的旧标签会显示「已结束」和新建按钮，而不是弹一条 `session/not-found`。
+- 刷新后指向死会话的标签会被自动清掉，不会点了就报错。
+
+### 兼容性
+
+- 与 2.1.1 相同：`engines.dsh` `>=0.2.2-rc.1 <0.3.0-0`，Node.js `>=22.19.0`。
+
 ## 2.1.1 — 修复侧聊「突然消失」
 
 这一版专门修一个很烦的毛病：侧聊开着开着，标签还在，内容没了，只剩一个「新建侧聊」按钮。原因是生命周期设计得太脆，不是偶发渲染 bug。
@@ -28,7 +66,7 @@
 - 新增 `HOLD_GRACE_MS = 60_000` 与 `scheduleReclaim()` / `cancelReclaim()`：最后一个持有者离开后先排队回收，`attach` 成功就取消；宽限期用尽且确实没人回来才 `dispose`。
 - `hold` 断连、`release` 归零两处都改成走宽限期，不再立即销毁。
 - `closeSideChat()` 开头 `cancelReclaim(binding)`，主动关闭不排队。
-- 修嵌套守卫：`attached` 的 key 是子会话 id，原判断 `attached.has(parentSessionId)` 永远为假，侧聊套侧聊的守卫形同虚设；改为按父会话判断。
+- 嵌套守卫：复核后确认原判断（`attached` 的 key 是子会话 id，命中说明父会话本身是侧聊）语义正确，只补了注释说明，未改行为。同一主对话下开多个侧聊是允许的。
 
 **其它**
 

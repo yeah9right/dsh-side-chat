@@ -98,6 +98,50 @@ window.__ModuleLoader__.load({
       return result.value;
     }
 
+    /**
+     * 会话在 Host 侧已经不存在：被宽限期回收、主动关闭，或 Host 重启后没有记录。
+     * 后者的错误码是 `session/not-found`，不带任何 side-chat 前缀。
+     */
+    function isGone(error) {
+      return error?.code === 'side-chat/expired' || error?.code === 'session/not-found';
+    }
+
+    /** 确认已死：标成过期并落盘摘除，标签会退化成「已结束 + 新建」。 */
+    function markGone(childId) {
+      const record = records.get(childId);
+      if (record === undefined || record.closed === true) {
+        return;
+      }
+      update(childId, { closed: true, expired: true, closeState: null, error: null });
+    }
+
+    /**
+     * 问一次 Host 这些侧聊还活不活着。`probe` 只读不登记 holder：
+     * 探活本身不该把一条没人看的侧聊永久续命。
+     * 认不出来的直接摘掉，避免重载后复活一个指向死会话的幽灵标签。
+     */
+    async function verifyRecords() {
+      const pending = [];
+      for (const [childId, record] of records) {
+        if (record.closed !== true && record.parentSessionId !== undefined) {
+          pending.push(childId);
+        }
+      }
+      await Promise.all(pending.map(async (childId) => {
+        const record = records.get(childId);
+        if (record === undefined) {
+          return;
+        }
+        try {
+          await call('probe', { childId, parentSessionId: record.parentSessionId });
+        } catch (error) {
+          if (isGone(error)) {
+            markGone(childId);
+          }
+        }
+      }));
+    }
+
     function notify(sessionId, error) {
       const context = root.sessions.scope(sessionId);
       if (context === undefined) {
@@ -235,8 +279,9 @@ window.__ModuleLoader__.load({
           return;
         }
         if (childId !== undefined) {
-          await call('close', { childId });
+          await call('close', { childId }).catch(() => {});
           records.delete(childId);
+          persist();
         }
         notify(parentSessionId, error);
         throw error;
@@ -261,7 +306,7 @@ window.__ModuleLoader__.load({
         await call('close', { childId }).catch((error) => {
           // Absence is a completed close, including expiry during the dialog.
           // Other failures still preserve the tab for cleanup and retry.
-          if (error.code !== 'side-chat/expired') {
+          if (!isGone(error)) {
             throw error;
           }
         });
@@ -469,8 +514,10 @@ window.__ModuleLoader__.load({
           try {
             value = await call('attach', { ...parsed, clientId: holderId });
           } catch (error) {
-            if (error.code === 'side-chat/expired') {
-              update(parsed.childId, { closed: true, expired: true, closeState: null, error: error.message });
+            // 会话没了（被回收 / Host 重启后不存在）都算结束，落到友好提示，
+            // 不要让 `session/not-found` 冒成一条裸报错横幅。
+            if (isGone(error)) {
+              markGone(parsed.childId);
             }
             yield { ok: false, error: { code: error.code ?? 'side-chat/unavailable', message: error.message, details: {} } };
             return;
@@ -500,7 +547,7 @@ window.__ModuleLoader__.load({
               records.delete(parsed.childId);
               persist();
               await call('release', { childId: parsed.childId, clientId: holderId }).catch((error) => {
-                if (error.code !== 'side-chat/expired') {
+                if (!isGone(error)) {
                   console.warn('[side-chat] failed to release temporary chat', error);
                 }
               });
@@ -541,6 +588,9 @@ window.__ModuleLoader__.load({
           window.addEventListener('beforeunload', markUnloading);
           restoreStored();
           connectLifetime();
+          // 恢复出来的记录只是「上次存在过」，Host 可能早把它回收了。
+          // 探活失败会自动摘除，不会留下点了就报错的幽灵标签。
+          void verifyRecords();
           return () => {
             window.removeEventListener('pagehide', markUnloading);
             window.removeEventListener('beforeunload', markUnloading);

@@ -262,6 +262,11 @@ async function dispatch(ctx, attached, opening, endpoint, payload) {
       cancelReclaim(binding)
       return { ok: true, value: describe(binding) }
     }
+    if (endpoint === 'probe') {
+      // 只回答「还活着吗」：不登记 holder，也不打断宽限期计时。
+      // 客户端用它筛掉重载后指向已回收会话的陈旧记录。
+      return { ok: true, value: describe(binding) }
+    }
     if (endpoint === 'release') {
       binding.holders.delete(readString(payload, 'clientId'))
       if (binding.holders.size === 0) {
