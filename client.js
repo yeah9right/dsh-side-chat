@@ -389,16 +389,17 @@ window.__ModuleLoader__.load({
       const attempted = props.useSession((value) => value.promptAttempted);
       const childId = props.useSession((value) => value.sessionId);
       const record = useRecord(childId);
+      const hasContent = attempted || running || record?.hasContent === true;
       React.useEffect(() => {
         if (record !== undefined) {
           update(childId, {
-            running, hasContent: record.hasContent || attempted,
+            running, hasContent,
             unread: record.visible ? false : record.unread || (record.running && !running),
           });
         }
-      }, [childId, running, attempted, record?.visible]);
+      }, [childId, running, hasContent, record?.visible]);
       return h(React.Fragment, null,
-        !attempted ? h('div', { style: { flex: '1 1 auto', display: 'grid', placeContent: 'center', textAlign: 'center', padding: 24 }, 'data-sidechat-empty': '' },
+        !hasContent ? h('div', { style: { flex: '1 1 auto', display: 'grid', placeContent: 'center', textAlign: 'center', padding: 24 }, 'data-sidechat-empty': '' },
           h('strong', null, t('title')), h('p', null, t('empty'))) : props.renderSlot('conversation.session', { view: 'chat' }));
     }
 
@@ -478,51 +479,17 @@ window.__ModuleLoader__.load({
     }
 
     function registerHeaderMenu(ctx) {
-      const name = 'conversation.session.header.utilities';
-      let source;
-      let remove = () => {};
-      const reconcile = () => {
-        const next = ctx.slots.entries(name).find((entry) => entry.options.id === 'session-log-download' && (entry.options.priority ?? 0) === 0);
-        if (source === next) {
-          return;
-        }
-        remove();
-        source = next;
-        if (source === undefined) {
-          return;
-        }
-        // Shadow the existing slot cell, preserving its injected controller and
-        // native Menu, Button, download dialog, feedback and keyboard behavior.
-        // The host menu has no item slot in this DSH release.
-        const native = source;
-        function SideChatHeaderMenu(props) {
-          const tree = native.component(props);
-          if (records.has(props.sessionId)) {
-            return tree;
-          }
-          const [menu, ...rest] = React.Children.toArray(tree.props.children);
-          const extended = React.cloneElement(menu, {
-            items: [{ id: 'sidechat.new', label: t('new'), icon: h(SideChatIcon) }, ...menu.props.items],
-            onSelect: (id) => {
-              if (id === 'sidechat.new') {
-                menu.props.onClose();
-                openSideChat(props.sessionId);
-              } else {
-                menu.props.onSelect(id);
-              }
-            },
-          });
-          return React.cloneElement(tree, undefined, extended, ...rest);
-        }
-        remove = ctx.slots.register({
-          name, ...native.options, priority: -1,
-          locale: native.locale, inject: native.inject,
-          ...(native.store === undefined ? {} : { store: native.store }),
-        }, SideChatHeaderMenu);
-      };
-      const stop = ctx.slots.subscribe(name, reconcile);
-      reconcile();
-      return () => { stop(); remove(); };
+      ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({
+        name: 'contextMenu.icon', key: 'sidechat.new',
+      }, SideChatIcon));
+      ctx.effect(() => ctx.contextMenus.register({
+        id: 'sidechat.header', target: 'sessionHeader', order: 50,
+        observe: () => [ctx.locale],
+        resolve: ({ sessionId }) => records.has(sessionId) ? [] : [{
+          id: 'new', label: t('new'), icon: { key: 'sidechat.new' },
+          run: () => openSideChat(sessionId),
+        }],
+      }), 'side-chat: native header menu');
     }
 
     function registerTab(ctx) {
@@ -558,11 +525,23 @@ window.__ModuleLoader__.load({
           const authority = ctx.sessions.retainAgentScope(parsed.childId);
           let reference;
           try {
-            reference = ctx.sessions.retain(parsed.childId, { source: 'sideChat', signal: options.signal });
+            // DSH 0.3 only assembles chat rows while a conversation facet is held.
+            reference = ctx.sessions.retain(parsed.childId, {
+              source: 'sidebarChat', facets: { conversation: true }, signal: options.signal,
+            });
           } finally {
             authority.release();
           }
           try {
+            // promptAttempted belongs to the current client. A restored tab may
+            // already have its own turns even before this client sends anything.
+            await reference.ready;
+            if (options.signal.aborted) return;
+            const feed = ctx.sessions.binding(parsed.childId)?.eventSource;
+            const inherited = new Set(value.inheritedTurns);
+            const hasOwnTurn = feed?.getSnapshot().entries.some(({ event }) =>
+              event.type === 'turn/start' && !inherited.has(event.data.turn));
+            if (hasOwnTurn) update(parsed.childId, { hasContent: true });
             yield { ok: true, value: { ...parsed, ...value, reference } };
             await waitForAbort(options.signal);
           } finally {
@@ -579,7 +558,7 @@ window.__ModuleLoader__.load({
           }
         },
       }), 'side-chat: transient resources');
-      ctx.effect(() => ctx.slots.inject('conversation.session.header.utilities', () => registerHeaderMenu(ctx)), 'side-chat: native header menu');
+      ctx.inject(['contextMenus'], registerHeaderMenu);
       ctx.effect(() => root.sidebarRight.registerCloseHandler(KIND, beforeClose), 'side-chat: close contract');
       ctx.effect(() => ctx.sidebarRightTabs.register({
         id: TAB_ID, kind: KIND, patterns: [`${PREFIX}**`], priority: 'extension', keepMounted: true,

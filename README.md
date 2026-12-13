@@ -2,7 +2,7 @@
 
 在 DeepSeek Harness Web GUI 里开临时侧聊：交互对齐 Codex 桌面版的临时 Side chat——从当前对话分叉出一支独立提问，不打断主聊，不写会话日志，关掉就没了。
 
-> **来源**：本项目改造自 [Lone-Jade/dsh-side-chat](https://github.com/Lone-Jade/dsh-side-chat)（npm `dsh-sidebar-chat@2.0.2`，MIT）。上游面向 DSH 0.2.1，这里适配到 **DSH 0.2.2**，并把唯一的断裂接口 `agentLoop.setupAndPublish` 换成 `agentLoop.initializeAgent`。改动细节见 [NOTICE](NOTICE)。
+> 本项目基于 [Lone-Jade/dsh-side-chat](https://github.com/Lone-Jade/dsh-side-chat)（npm `dsh-sidebar-chat@2.0.2`，MIT）改造，详见 [NOTICE](NOTICE)。当前分支已在 **DSH Desktop 0.3.0-rc.1** 上验证。使用 DSH 0.2.2 时请保留插件 2.1.4。
 
 ## 怎么用
 
@@ -31,9 +31,10 @@
 ## 实现要点
 
 - `runtime.js` 复用 DSH 原生 fork，保留图片、工具调用/结果、有效压缩历史。
-- 用 AgentLoop 内部方法 `initializeAgent(ctx, { session, agentOptions, source: 'startup', setup })` 建 Agent，**不传 `stored`**，所以不申请持久化句柄。宿主没有“先落盘再删除”或“关闭后归档”的等价路径，这是唯一可行的内存态做法。
+- 由宿主的 `connection.rpc.handle` 注册需认证的通道，宿主负责请求校验和断线通知。
+- 使用宿主的 `buildForkCreation` 构建快照，交给 `ArraySessionData` 和 `agents.createFromData`，不申请持久化写句柄。空主聊使用空的内存会话。
 - 侧聊的导航摘要伪造宿主已有的隐藏标记 `origin: 'subagent'` 并省略 `parentSessionId`；列表、查询、搜索结果排除这些临时 id。真实 Session header 和原生输入路由不变。
-- 客户端从认证身份直接建立作用域（`retainAgentScope` + `retain`），不依赖普通会话列表。
+- 客户端通过 `retainAgentScope` 和 `retain` 连接临时会话。新版需要显式请求 `facets: { conversation: true }` 才能显示消息。重连时会检查侧聊自身的对话轮次，恢复已有消息。
 - 一个浏览器窗口共享一条生命周期长连接（`hold` 端点）；断线时客户端按 `400/800/1600/3200/6400/12800ms` 退避重连，退避用完就固定每 30 秒一直重试，**永不放弃**。窗口掉线不代表侧聊结束。
 - 侧聊没有按时间回收的路径：窗口掉线、刷新、休眠都只丢掉持有者，不 `dispose`。只有 `close` 端点（用户点关闭）或宿主进程退出才真正结束。
 - 只读端点 `probe` 用于探活：不登记持有者。**开着的标签**每 45 秒用 `attach` 认领一次，没开的只 `probe`。客户端把所有 `session/not-found` 与 `side-chat/expired` 同等处理，统一退化成「已结束 + 新建」，并且这个「已死」标记优先于仍然挂着的旧内容渲染。
@@ -41,13 +42,13 @@
 
 ### 依赖的内部接口（升级需重验）
 
-`agentLoop.initializeAgent`、`SessionStore.prepare/fork` 的 Proxy 绕过、`sessionController.listState.summaryFor`、`sessionQuery._corpus.listSessions`、右侧栏 `openTabIn`/`closeIn`/`registerCloseHandler`、`data-chat-turn`。
+桌面宿主入口的模块解析、`connection.rpc.handle`、`buildForkCreation`、`ArraySessionData`、`agents.createFromData`、`sessionController.listState.summaryFor`、`sessionQuery._corpus.listSessions`、右侧栏 `openTabIn`/`closeIn`/`registerCloseHandler`、`data-chat-turn`。
 
 这些是宿主内部接口，不是公开 API。DSH 升级到大版本后如果侧聊打不开，先查这里。
 
 ## 安装
 
-三种方式，任选一种。
+使用 DSH 0.3 时，若插件市场或 Release 仍为 2.1.4，请按第 3 种方式安装当前分支。
 
 ### 1. 插件市场（推荐）
 
@@ -69,11 +70,11 @@ gh release download --repo yeah9right/dsh-side-chat --pattern '*.tgz'
 {"dependencies": {"@yeah9right/dsh-side-chat": "link:D:/path/to/dsh-side-chat"}}
 ```
 
-改完 Host 半（`index.js`／`runtime.js`）需要重启 DSH；只改 Client 半（`client.js`）刷新页面即可，HMR 会按文件 mtime 重新发版并把新 bundle 推给浏览器。
+更新前请先保存需要保留的侧聊内容。停用并重新启用插件会结束已打开的临时侧聊。若宿主仍在运行旧代码，待其他任务完成后重启 DSH。
 
 ## 兼容性
 
-- `engines.dsh`: `>=0.2.2-rc.1 <0.3.0-0`。宿主 0.2.2 之前没有 `initializeAgent`，装不上。
+- `engines.dsh` 为 `>=0.3.0-rc.1 <0.4.0-0`。已实测的桌面版为 `0.3.0-rc.1`。
 - Node.js `>=22.19.0`。
 
 ## 文件

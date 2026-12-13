@@ -1,14 +1,14 @@
-/** Temporary side conversations for DSH 0.2.2-rc.3. Native forks, composer,
+/** Temporary side conversations for DSH 0.3.0-rc.1. Native forks, composer,
  * and tools; no persistence handle, workspace membership, or parent syncing. */
 
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { hideSideHistory, prepareSideFork, publishSideAgent } from './runtime.js'
+import { hideSideHistory, prepareSideFork } from './runtime.js'
 
 export const name = 'side-chat'
 
 /** The side Agent table and the Web carrier of the private channel. */
-export const inject = ['agents', 'agentLoop', 'sessions', 'sessionController', 'sessionQuery', 'systemPrompt', 'workingDirectory', 'tools']
+export const inject = ['agents', 'agentLoop', 'sessionData', 'sessions', 'sessionController', 'sessionQuery', 'systemPrompt', 'workingDirectory', 'tools']
 
 /** Client ⇄ Host channel for context attachment. */
 const CHANNEL = '/side-chat'
@@ -50,16 +50,11 @@ export function apply(ctx) {
   }, 'side-chat: dispose transient agents')
 
   ctx.inject(['connection', 'webServer'], (scope) => {
-    scope.effect(
-      () => scope.webServer.register({
-        kind: 'prefix',
-        path: CHANNEL,
-        handler: (req, res) => {
-          void serveChannel(ctx, attached, opening, clients, req, res)
-        },
-      }),
-      'side-chat: context channel',
-    )
+    // DSH authenticates the route and validates the RPC envelope before dispatch.
+    scope.connection.rpc.handle(CHANNEL, (endpoint, payload, signal) => {
+      if (endpoint === 'hold') return holdClient(clients, attached, payload, signal)
+      return dispatch(ctx, attached, opening, endpoint, payload)
+    })
   })
 }
 
@@ -73,110 +68,24 @@ class SideChatError extends Error {
   }
 }
 
-/**
- * Serve one Connection-shaped RPC request on the plugin's authenticated route.
- * @param {*} ctx Host context.
- * @param {Map} attached live side-chat bindings.
- * @param {Map} opening in-flight forks keyed by parent.
- * @param {import('node:http').IncomingMessage} req node request.
- * @param {import('node:http').ServerResponse} res node response.
- * @returns {Promise<void>}
- */
-async function serveChannel(ctx, attached, opening, clients, req, res) {
-  try {
-    await serveChannelRequest(ctx, attached, opening, clients, req, res)
-  } catch (_error) {
-    try {
-      if (!res.headersSent) {
-        res.writeHead(500)
-      }
-      res.end()
-    } catch (_unavailable) {
-      // The socket is already gone.
+// A disconnected window drops its claims, never the temporary conversations.
+async function holdClient(clients, attached, payload, signal) {
+  const clientId = readString(payload, 'clientId')
+  if (clientId === undefined || clients.has(clientId)) {
+    return { ok: false, error: { code: 'side-chat/bad-request', message: 'Invalid or duplicate clientId', details: {} } }
+  }
+  await new Promise((resolve) => {
+    const finish = () => {
+      signal.removeEventListener('abort', finish)
+      clients.delete(clientId)
+      for (const binding of attached.values()) binding.holders.delete(clientId)
+      resolve()
     }
-  }
-}
-
-/**
- * Answer one channel request after {@link serveChannel} installed its boundary.
- * @param {*} ctx Host context.
- * @param {Map} attached live side-chat bindings.
- * @param {Map} opening in-flight forks keyed by parent.
- * @param {import('node:http').IncomingMessage} req node request.
- * @param {import('node:http').ServerResponse} res node response.
- * @returns {Promise<void>}
- */
-async function serveChannelRequest(ctx, attached, opening, clients, req, res) {
-  const connection = service(ctx, 'connection')
-  if (connection === undefined) {
-    res.writeHead(503)
-    res.end()
-    return
-  }
-  const rejection = connection.requestRejection(req)
-  if (rejection !== undefined) {
-    res.writeHead(rejection)
-    res.end()
-    return
-  }
-  const pathname = new URL(req.url ?? '/', 'http://x').pathname
-  const endpoint = pathname.startsWith(`${CHANNEL}/`) ? pathname.slice(CHANNEL.length + 1) : undefined
-  if (req.method !== 'POST' || endpoint === undefined) {
-    res.writeHead(404)
-    res.end()
-    return
-  }
-  if (req.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase() !== 'application/json') {
-    res.writeHead(415)
-    res.end()
-    return
-  }
-  const chunks = []
-  for await (const chunk of req) {
-    chunks.push(chunk)
-  }
-  let body
-  try {
-    body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-  } catch {
-    res.writeHead(400)
-    res.end()
-    return
-  }
-  if (typeof body !== 'object' || body === null || body.type !== 'client-request'
-    || typeof body.rpcId !== 'string' || body.method !== endpoint) {
-    res.writeHead(400)
-    res.end()
-    return
-  }
-  if (endpoint === 'hold') {
-    const clientId = readString(body.payload, 'clientId')
-    if (clientId === undefined || clients.has(clientId)) {
-      res.writeHead(400)
-      res.end()
-      return
-    }
-    // One held connection per window, shared by all its side chats. One per
-    // tab would exhaust the browser's HTTP/1 connection pool with several tabs.
-    await new Promise((resolve) => {
-      const finish = () => { clients.delete(clientId); resolve() }
-      clients.set(clientId, finish)
-      res.once('close', () => {
-        finish()
-        // 窗口断开只丢掉持有者，不销毁侧聊：没被显式关掉就一直留着，
-        // 窗口重连后 healthCheck 的 attach 会重新认领。
-        for (const binding of attached.values()) {
-          binding.holders.delete(clientId)
-        }
-      })
-    })
-    res.writeHead(200, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ type: 'server-response', rpcId: body.rpcId, result: { ok: true, value: { closed: true } } }))
-    return
-  }
-  const result = await dispatch(ctx, attached, opening, endpoint, body.payload)
-  res.writeHead(200, { 'content-type': 'application/json' })
-  res.end(JSON.stringify({ type: 'server-response', rpcId: body.rpcId, result }))
+    clients.set(clientId, finish)
+    if (signal.aborted) finish()
+    else signal.addEventListener('abort', finish, { once: true })
+  })
+  return { ok: true, value: { closed: true } }
 }
 
 /** Plugin-owned transient side chats. Repeated transport requests are idempotent. */
@@ -279,10 +188,11 @@ async function openSideChat(ctx, attached, parentSessionId, requestId) {
   const binding = { childId, parentSessionId, requestId, index, holders: new Set() }
   attached.set(childId, binding)
   try {
-    const session = prepareSideFork(service(ctx, 'sessions'), parent.session, childId)
-    binding.inheritedTurns = session.snapshotEvents().filter((event) => event.type === 'turn/start').map((event) => event.data.turn)
     const cwd = parent.ctx.get('workingDirectory').get(parent.session)
-    binding.ready = publishSideAgent(ctx, session, modelOptions(parent.session.requestHeader()?.config ?? parent.options), (scope, agent) => {
+    const agentOptions = modelOptions(parent.session.requestHeader()?.config ?? parent.options)
+    const data = prepareSideFork(service(ctx, 'sessionData'), parent.session, childId, cwd)
+    binding.inheritedTurns = data.snapshotEvents().filter((event) => event.type === 'turn/start').map((event) => event.data.turn)
+    const setup = (scope, agent) => {
       scope.get('agentPresets')?.composeFrom(scope, parent.ctx)
       agent.inbox.clear()
       agent.session.append('working-directory/change', { cwd })
@@ -309,7 +219,8 @@ async function openSideChat(ctx, attached, parentSessionId, requestId) {
         }
         return undefined
       })
-    })
+    }
+    binding.ready = service(ctx, 'agents').createFromData(data, { mode: 'create', agentOptions, setup })
     binding.handle = await binding.ready
     return describe(binding)
   } catch (error) {

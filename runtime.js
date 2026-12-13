@@ -1,39 +1,21 @@
-/**
- * DSH 0.2.2-rc.3 adapters for memory-only forks with the native composer.
- *
- * 与上游 2.0.2 的差异（本仓库改造点）：
- *  - 0.2.2-rc.3 的 AgentLoop 已移除 `setupAndPublish`，改为内部 `initializeAgent`。
- *  - `initializeAgent(ownerCtx, { session, agentOptions, source, setup })` 不传
- *    `stored` 时不会申请持久化写句柄，因此侧聊始终只存在于内存里。
- */
+import { createRequire } from 'node:module'
 
-/** 用 prepare 替换 create，让 fork 出来的 session 不进 store、不发 session/created。 */
-export function prepareSideFork(sessions, parent, childId) {
-  const store = new Proxy(sessions, {
-    get(target, key, receiver) {
-      if (key === 'create') {
-        return (id, options) => target.prepare(id, options)
-      }
-      return Reflect.get(target, key, receiver)
-    },
-  })
-  return store.fork(parent, undefined, childId)
-}
+// Resolve the desktop Host's own SDK, including when this plugin is linked
+// outside the profile. A second installed SDK may have different state keys.
+const host = createRequire(process.argv[1])
 
-/**
- * 用 AgentLoop 的原生初始化事务发布一个内存态 Agent。
- *
- * 关键点：`stored` 缺省 —— 不 open 任何写句柄，`session/event` 只进内存，
- * 不会产生 JSONL。绝不"先落盘再删"。
- */
-export async function publishSideAgent(ctx, session, options, setup) {
-  const loop = ctx.get('agentLoop')
-  return loop.initializeAgent(ctx, {
-    session,
-    agentOptions: options,
-    source: 'startup',
-    setup,
-  })
+export function prepareSideFork(service, parent, childId, cwd) {
+  const { ArraySessionData, buildForkCreation } = host('@deepseek-ai/dsh-session-data')
+  const { buildSessionHeader, checkSessionLog } = host('@deepseek-ai/dsh-session')
+  const source = parent.readonlyView()
+  const meta = { cwd, agentPreset: parent.header.agentPreset }
+  // The normal source.fork() opens a persistent write handle. Reuse only its
+  // seed builder, including interrupted-turn closers, then keep the log in RAM.
+  const { header, options } = source.isEmpty
+    ? { header: buildSessionHeader(childId, meta), options: {} }
+    : buildForkCreation(source, childId, { at: source.seq - 1, meta })
+  const log = checkSessionLog(childId, header, options.seed, options.inheritedEventCount, 'snapshot')
+  return new ArraySessionData(log, service)
 }
 
 /** 让临时侧聊不出现在会话列表、搜索结果与导航摘要里。 */
